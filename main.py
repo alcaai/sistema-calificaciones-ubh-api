@@ -1,10 +1,12 @@
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-import pandas as pd
 from io import BytesIO
 import os
 from dotenv import load_dotenv
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+from openpyxl.utils import get_column_letter
 
 # Cargar variables de entorno
 load_dotenv()
@@ -47,17 +49,32 @@ async def upload_template(file: UploadFile = File(...)):
         contents = await file.read()
         excel_data = BytesIO(contents)
         
-        # Leer Excel manteniendo el formato
-        df = pd.read_excel(excel_data, sheet_name=0)
+        # Leer Excel con openpyxl
+        workbook = load_workbook(excel_data)
+        sheet = workbook.active
         
-        # Reemplazar valores NaN con cadenas vacías para evitar errores JSON
-        df = df.fillna("")
+        # Obtener datos de las celdas
+        data = []
+        headers = []
+        
+        # Obtener encabezados (asumiendo que están en la fila 1)
+        for cell in sheet[1]:
+            headers.append(cell.value if cell.value is not None else "")
+        
+        # Obtener datos (desde la fila 2)
+        for row in sheet.iter_rows(min_row=2, values_only=True):
+            row_data = {}
+            for i, value in enumerate(row):
+                if i < len(headers):
+                    row_data[headers[i]] = value if value is not None else ""
+            if any(row_data.values()):  # Solo agregar filas que no estén vacías
+                data.append(row_data)
         
         return JSONResponse(content={
             "message": "Template cargado correctamente",
-            "columns": df.columns.tolist(),
-            "data": df.to_dict(orient="records"),
-            "total_rows": len(df),
+            "columns": headers,
+            "data": data,
+            "total_rows": len(data),
             "success": True
         })
         
@@ -71,18 +88,13 @@ async def upload_template(file: UploadFile = File(...)):
 async def save_grades(data: dict):
     """Guardar las calificaciones en el formato del instituto"""
     try:
-        # Reconstruir el DataFrame con las calificaciones
-        df = pd.DataFrame(data["data"])
+        # Obtener datos
+        grades_data = data["data"]
         materia = data.get("materia", "MATERIA PENTATEUCO")
         fecha_curso = data.get("fecha_curso", "MARZO A ABRIL 2024")
         
         # Crear el Excel con el formato exacto del instituto
         buffer = BytesIO()
-        
-        # Usar openpyxl directamente para control total del formato
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
-        from openpyxl.utils import get_column_letter
         
         workbook = Workbook()
         worksheet = workbook.active
@@ -135,7 +147,7 @@ async def save_grades(data: dict):
             cell.fill = header_fill
         
         # Insertar datos de estudiantes (comenzando en fila 9)
-        for row_idx, student in enumerate(df.to_dict('records'), 9):
+        for row_idx, student in enumerate(grades_data, 9):
             worksheet.cell(row=row_idx, column=1, value=student.get('NO.', ''))
             worksheet.cell(row=row_idx, column=2, value=student.get('NOMBRE', ''))
             worksheet.cell(row=row_idx, column=3, value=student.get('APELLIDO', ''))
@@ -224,24 +236,29 @@ async def create_empty_template(data: dict):
         fecha_curso = data.get("fecha_curso", "MARZO A ABRIL 2024")
         
         # Crear template con la cantidad de estudiantes especificada (formato oficial)
-        template_data = {
-            "NO.": ["" for _ in range(student_count)],  # Vacío para que el maestro ponga la matrícula
-            "NOMBRE": ["" for _ in range(student_count)],
-            "APELLIDO": ["" for _ in range(student_count)],
-            "25% ASISTENCIA": [0 for _ in range(student_count)],
-            "25% TAREA": [0 for _ in range(student_count)],
-            "25% PROYECTO": [0 for _ in range(student_count)],
-            "25% EXAMEN": [0 for _ in range(student_count)],
-            "TOTAL": ["0.00%" for _ in range(student_count)],
-            "NOTA": ["" for _ in range(student_count)],
-            "OBSERVACION": ["" for _ in range(student_count)]
-        }
+        template_data = []
+        for i in range(student_count):
+            student = {
+                "NO.": "",  # Vacío para que el maestro ponga la matrícula
+                "NOMBRE": "",
+                "APELLIDO": "",
+                "25% ASISTENCIA": 0,
+                "25% TAREA": 0,
+                "25% PROYECTO": 0,
+                "25% EXAMEN": 0,
+                "TOTAL": "0.00%",
+                "NOTA": "",
+                "OBSERVACION": ""
+            }
+            template_data.append(student)
         
-        df = pd.DataFrame(template_data)
+        # Crear lista de columnas
+        columns = ["NO.", "NOMBRE", "APELLIDO", "25% ASISTENCIA", "25% TAREA", 
+                  "25% PROYECTO", "25% EXAMEN", "TOTAL", "NOTA", "OBSERVACION"]
         
         return JSONResponse(content={
-            "columns": df.columns.tolist(),
-            "data": df.to_dict(orient="records"),
+            "columns": columns,
+            "data": template_data,
             "success": True
         })
         
@@ -259,10 +276,28 @@ async def create_empty_template(data: dict):
 async def download_excel(data: dict):
     """Descargar archivo Excel con las calificaciones"""
     try:
-        df = pd.DataFrame(data["grades"])
+        grades_data = data["grades"]
         
+        # Crear workbook con openpyxl
+        workbook = Workbook()
+        worksheet = workbook.active
+        
+        # Si tenemos datos, usar la primera fila para obtener las columnas
+        if grades_data:
+            columns = list(grades_data[0].keys())
+            
+            # Escribir encabezados
+            for col_idx, column in enumerate(columns, 1):
+                worksheet.cell(row=1, column=col_idx, value=column)
+            
+            # Escribir datos
+            for row_idx, student in enumerate(grades_data, 2):
+                for col_idx, column in enumerate(columns, 1):
+                    worksheet.cell(row=row_idx, column=col_idx, value=student.get(column, ""))
+        
+        # Guardar en buffer
         buffer = BytesIO()
-        df.to_excel(buffer, index=False, engine='openpyxl')
+        workbook.save(buffer)
         buffer.seek(0)
         
         return JSONResponse(content={
